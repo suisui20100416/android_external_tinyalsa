@@ -889,7 +889,23 @@ struct pcm *pcm_open(unsigned int card, unsigned int device,
     if (!pcm)
         return &bad_pcm; /* TODO: could support default config here */
 
+    /* lte26007: CM11 时代联芯闭源 audio HAL (audio.primary.lc1860.so) 按旧版
+     * 9 字段 struct pcm_config 构造配置：offset 32 是 avail_min，没有
+     * silence_size 字段。Q 的结构体把 offset 32 当 silence_size、offset 36
+     * 才是 avail_min，于是旧 HAL 的 avail_min(14784) 被误当成 silence_size，
+     * 而 silence_threshold=0，3.10 内核 snd_pcm_sw_params() 因
+     * silence_size > silence_threshold 返回 EINVAL（cannot set sw params），
+     * 导致 PCM 打不开、系统无声。当 silence_size > silence_threshold（内核
+     * 必然拒绝的非法组合）时按旧布局解释：offset 32 作为 avail_min，
+     * silence_size 置 0，并忽略越界读到的 offset 36。 */
+    int legacy_config = config->silence_size > config->silence_threshold;
+    unsigned int legacy_avail_min = legacy_config ? config->silence_size : 0;
+
     pcm->config = *config;
+    if (legacy_config) {
+        pcm->config.avail_min = legacy_avail_min;
+        pcm->config.silence_size = 0;
+    }
 
     snprintf(fn, sizeof(fn), "/dev/snd/pcmC%uD%u%c", card, device,
              flags & PCM_IN ? 'c' : 'p');
@@ -996,11 +1012,11 @@ struct pcm *pcm_open(unsigned int card, unsigned int device,
         else
             pcm->config.avail_min = sparams.avail_min = 1;
     } else
-        sparams.avail_min = config->avail_min;
+        sparams.avail_min = pcm->config.avail_min;
 
     sparams.xfer_align = config->period_size / 2; /* needed for old kernels */
-    sparams.silence_threshold = config->silence_threshold;
-    sparams.silence_size = config->silence_size;
+    sparams.silence_threshold = pcm->config.silence_threshold;
+    sparams.silence_size = pcm->config.silence_size;
     pcm->boundary = sparams.boundary = pcm->buffer_size;
 
     while (pcm->boundary * 2 <= INT_MAX - pcm->buffer_size)
